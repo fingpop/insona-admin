@@ -46,6 +46,8 @@ class GatewayService {
   private _connectPromise: Promise<void> | null = null; // 存储连接中的 Promise，供并发调用等待
   private _syncTimer: NodeJS.Timeout | null = null; // 自动同步定时器
   private _cleanupTimer: NodeJS.Timeout | null = null; // 能耗明细清理定时器
+  private _connectSeq: number = 0;
+  private _lastQueuedEnergySeq: Map<string, number> = new Map();
 
   // ── 能耗写入队列：将并发事件合并为单个批量事务 ──────────────────────────
   // SQLite 写锁是数据库级别的，300 个并发事务 = 300 个连接抢一把锁
@@ -104,6 +106,16 @@ class GatewayService {
 
   // ─── Connection ────────────────────────────────────────────────────────────
 
+  private _destroyCurrentSocket(): void {
+    if (this.socket) {
+      const oldSocket = this.socket;
+      this.socket = null;
+      oldSocket.removeAllListeners();
+      try { oldSocket.destroy(); } catch { /* ignore */ }
+    }
+    this.buffer = "";
+  }
+
   connect(ip: string, port: number = 8091): Promise<void> {
     // 防止并发连接导致 socket 竞态
     if (this._connecting) {
@@ -112,24 +124,28 @@ class GatewayService {
       return this._connectPromise || Promise.reject(new Error("Connection lost"));
     }
     this._connecting = true;
+    const connectSeq = ++this._connectSeq;
 
-    // Always disconnect any existing socket first
-    if (this.socket) {
-      try { this.socket.destroy(); } catch { /* ignore */ }
-      this.socket = null;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
+    this._clearTimers();
+    this._destroyCurrentSocket();
+
     this.ip = ip;
     this.port = port;
     this._status = "connecting";
     this._isManualDisconnect = false; // 重置手动断开标志（用户主动连接）
     this.reconnectAttempts = 0;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
     debug(`Connecting to ${ip}:${port}...`);
     logger.info("Gateway", `正在连接网关 ${ip}:${port}`);
-    this._connectPromise = this._doConnect().finally(() => { this._connecting = false; this._connectPromise = null; });
+    this._connectPromise = this._doConnect(connectSeq).finally(() => {
+      if (this._connectSeq === connectSeq) {
+        this._connecting = false;
+        this._connectPromise = null;
+      }
+    });
     return this._connectPromise;
   }
 
@@ -137,6 +153,11 @@ class GatewayService {
     debug("Disconnecting...");
     logger.info("Gateway", `断开网关 ${this.ip}:${this.port}`);
     this._isManualDisconnect = true; // 标记为手动断开
+    this._connectSeq++;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this._clearTimers();
     // 断开前刷出待写入的能耗数据（避免丢失）
     if (this._energyBatchTimer) {
@@ -151,15 +172,11 @@ class GatewayService {
         logger.error("Gateway", `断连时能耗刷写失败: ${err instanceof Error ? err.message : err}`);
       }
     }
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.socket) {
-      try { this.socket.destroy(); } catch { /* ignore */ }
-      this.socket = null;
-    }
+    this._lastQueuedEnergySeq.clear();
+    this._destroyCurrentSocket();
     this._status = "disconnected";
+    this._connecting = false;
+    this._connectPromise = null;
 
     await this._updateGatewayStatus("disconnected");
 
@@ -170,17 +187,58 @@ class GatewayService {
     this.pendingRequests.clear();
   }
 
-  private _doConnect(): Promise<void> {
+  private _doConnect(connectSeq: number): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.socket = new net.Socket();
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this._destroyCurrentSocket();
 
-      this.socket.connect(this.port, this.ip, async () => {
+      const socket = new net.Socket();
+      this.socket = socket;
+
+      let settled = false;
+      let disconnectHandled = false;
+      let connectTimeout: NodeJS.Timeout | null = null;
+
+      const clearConnectTimeout = () => {
+        if (connectTimeout) {
+          clearTimeout(connectTimeout);
+          connectTimeout = null;
+        }
+      };
+
+      const triggerDisconnect = (err?: Error) => {
+        if (disconnectHandled || this._connectSeq !== connectSeq) return;
+        disconnectHandled = true;
+        clearConnectTimeout();
+        if (this.socket === socket) {
+          socket.removeAllListeners();
+          this.socket = null;
+          try { socket.destroy(); } catch { /* ignore */ }
+          this.buffer = "";
+        }
+        void this._handleDisconnect(connectSeq, err);
+      };
+
+      socket.connect(this.port, this.ip, async () => {
+        if (this._connectSeq !== connectSeq || this.socket !== socket) {
+          socket.removeAllListeners();
+          try { socket.destroy(); } catch { /* ignore */ }
+          return;
+        }
+        clearConnectTimeout();
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
         this._status = "connected";
         this.reconnectAttempts = 0;
         debug(`Connected to ${this.ip}:${this.port}`);
         logger.info("Gateway", `已连接网关 ${this.ip}:${this.port}`);
         this._broadcast({ type: "connected" });
-        this._startHeartbeatMonitor();
+        this._startHeartbeatMonitor(connectSeq);
         this._startCleanupTimer();
 
         try {
@@ -205,6 +263,9 @@ class GatewayService {
         }
         this._syncTimer = setTimeout(() => {
           this._syncTimer = null;
+          if (this._connectSeq !== connectSeq || this._status !== "connected") {
+            return;
+          }
           if (this._syncing) {
             debug("Auto-sync skipped: sync already in progress");
             return;
@@ -221,10 +282,14 @@ class GatewayService {
             });
         }, 1000); // 延迟1秒，确保前端 SSE 已连接
 
-        resolve();
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
       });
 
-      this.socket.on("data", (chunk: Buffer) => {
+      socket.on("data", (chunk: Buffer) => {
+        if (this._connectSeq !== connectSeq || this.socket !== socket) return;
         const hex = chunk.toString("hex");
         const utf8 = chunk.toString("utf8");
         traceRaw(`[RECV] hex=${hex} str=${JSON.stringify(utf8)}`);
@@ -237,32 +302,46 @@ class GatewayService {
         this._drainBuffer();
       });
 
-      this.socket.on("close", () => {
+      socket.on("close", () => {
+        if (this._connectSeq !== connectSeq || this.socket !== socket) return;
         debug("Socket closed");
-        this._handleDisconnect();
+        if (!settled) {
+          settled = true;
+          reject(new Error("连接已关闭"));
+        }
+        triggerDisconnect();
       });
 
-      this.socket.on("error", (err) => {
+      socket.on("error", (err) => {
+        if (this._connectSeq !== connectSeq || this.socket !== socket) return;
         const wasConnecting = this._status === "connecting";
         debug(`Socket error: ${err.message}`);
         logger.error("Gateway", `Socket 错误: ${err.message}`);
-        this._handleDisconnect(err);
-        if (wasConnecting) reject(new Error(`连接失败: ${err.message}`));
+        if (wasConnecting && !settled) {
+          settled = true;
+          reject(new Error(`连接失败: ${err.message}`));
+        }
+        triggerDisconnect(err);
       });
 
       // Timeout for initial connection
-      setTimeout(() => {
+      connectTimeout = setTimeout(() => {
+        if (this._connectSeq !== connectSeq || this.socket !== socket) return;
         if (this._status === "connecting") {
           debug("Connection timeout");
           logger.error("Gateway", `连接超时 ${this.ip}:${this.port}`);
-          this.socket?.destroy();
-          reject(new Error("连接超时，请检查 IP 地址和网络"));
+          if (!settled) {
+            settled = true;
+            reject(new Error("连接超时，请检查 IP 地址和网络"));
+          }
+          triggerDisconnect(new Error("连接超时"));
         }
       }, 10000);
     });
   }
 
-  private async _handleDisconnect(err?: Error) {
+  private async _handleDisconnect(connectSeq: number, err?: Error) {
+    if (this._connectSeq !== connectSeq) return;
     this._clearTimers();
     this._status = "disconnected";
     this._broadcast({ type: "disconnected", error: err?.message });
@@ -278,12 +357,15 @@ class GatewayService {
       debug("Failed to mark devices offline:", dbErr);
     }
 
+    if (this._connectSeq !== connectSeq) return;
+
     // 只有非手动断开才自动重连
     if (!this._isManualDisconnect) {
       await this._updateGatewayStatus("reconnecting");
+      if (this._connectSeq !== connectSeq || this._isManualDisconnect) return;
       debug("Unexpected disconnect, will attempt to reconnect");
       logger.warn("Gateway", `网关意外断开，准备重连${err ? `: ${err.message}` : ""}`);
-      this._scheduleReconnect();
+      this._scheduleReconnect(connectSeq);
     } else {
       await this._updateGatewayStatus("disconnected");
       debug("Manual disconnect, skipping auto-reconnect");
@@ -291,7 +373,14 @@ class GatewayService {
     }
   }
 
-  private _scheduleReconnect() {
+  private _scheduleReconnect(connectSeq: number) {
+    if (this._connectSeq !== connectSeq || this._isManualDisconnect || this._status === "connected") {
+      return;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
       this._updateGatewayStatus("error").catch(() => {});
       debug("Max reconnect attempts reached, giving up");
@@ -306,12 +395,25 @@ class GatewayService {
     this.reconnectAttempts++;
     debug(`Scheduling reconnect in ${delay}ms (attempt ${this.reconnectAttempts})`);
     this.reconnectTimer = setTimeout(() => {
-      this._doConnect()
+      this.reconnectTimer = null;
+      if (this._connectSeq !== connectSeq || this._isManualDisconnect || this._status === "connected") {
+        return;
+      }
+      const nextSeq = ++this._connectSeq;
+      this._status = "connecting";
+      this._connecting = true;
+      this._connectPromise = this._doConnect(nextSeq)
         .then(() => {
           debug("Reconnected successfully");
           // queryDevices() 已在 _doConnect 中自动调用，无需重复
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          if (this._connectSeq === nextSeq) {
+            this._connecting = false;
+            this._connectPromise = null;
+          }
+        });
     }, delay);
   }
 
@@ -332,11 +434,17 @@ class GatewayService {
     this.pendingRequests.clear();
   }
 
-  private _startHeartbeatMonitor() {
+  private _startHeartbeatMonitor(connectSeq: number) {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
     this.heartbeatTimer = setInterval(() => {
+      if (this._connectSeq !== connectSeq) return;
       if (this.socket?.destroyed) {
         debug("Heartbeat detected dead socket");
-        this._handleDisconnect();
+        this._destroyCurrentSocket();
+        void this._handleDisconnect(connectSeq);
       }
     }, 120_000);
   }
@@ -977,9 +1085,10 @@ class GatewayService {
       const today = getLocalDate();
       const currentHour = now.getHours();
 
-      // 去重：基于 Device.maxEnergySeq（不会被清理，持久可靠）
-      // 网关每次上报都携带全部历史序列号，必须只处理 > maxEnergySeq 的新序列
-      const lastSeq = device.maxEnergySeq;
+      // 去重：基于 Device.maxEnergySeq 与内存高水位 _lastQueuedEnergySeq（防止并发竞态）
+      // 网关每次上报都携带全部历史序列号，必须只处理 > lastSeq 的新序列
+      const lastSeq = Math.max(device.maxEnergySeq, this._lastQueuedEnergySeq.get(deviceId) ?? 0);
+      const seenSeqs = new Set<number>();
 
       const dataPoints: Array<{
         sequence: number;
@@ -998,10 +1107,11 @@ class GatewayService {
         const sequence = energy[i] as number;      // 序号
         const percentValue = energy[i + 1] as number; // 百分比
 
-        // 跳过已处理的旧序列
-        if (sequence <= lastSeq) {
+        // 跳过已处理的旧序列或同一上报内的重复序列
+        if (sequence <= lastSeq || seenSeqs.has(sequence)) {
           continue;
         }
+        seenSeqs.add(sequence);
 
         // 计算能耗
         // 实际功率 = 额定功率 × 百分比
@@ -1027,6 +1137,8 @@ class GatewayService {
       if (dataPoints.length === 0) {
         return;
       }
+
+      this._lastQueuedEnergySeq.set(deviceId, maxSeqInBatch);
 
       debug(`[ENERGY] ${dataPoints.length} new data points for device ${deviceId}, seq ${lastSeq} -> ${maxSeqInBatch}`);
 
@@ -1067,10 +1179,11 @@ class GatewayService {
     if (this._pendingEnergyWrites.length === 0) return;
 
     this._processingEnergyBatch = true;
+    let batch: typeof this._pendingEnergyWrites = [];
 
     try {
       // 取出当前批次，允许处理期间新事件继续入队
-      const batch = this._pendingEnergyWrites.splice(0);
+      batch = this._pendingEnergyWrites.splice(0);
       const startTime = Date.now();
 
       // 确保聚合表的 Schema 存在（首次运行时）
@@ -1099,24 +1212,65 @@ class GatewayService {
 
       // 单个事务处理整批 —— 300 个设备 = 1 个事务（而非 300 个）
       await prisma.$transaction(async (tx) => {
-        for (const write of batch) {
-          const { deviceId, dataPoints, power, period, totalKwh, maxPower, lastPower, lastPercent, maxSeqInBatch, today, currentHour } = write;
+        const uniqueDeviceIds = Array.from(new Set(batch.map((w) => w.deviceId)));
+        const committedSeqMap = new Map<string, number>();
+        if (uniqueDeviceIds.length > 0) {
+          const dbDevices = await tx.$queryRaw<Array<{ id: string; maxEnergySeq: number }>>`
+            SELECT id, maxEnergySeq FROM Device WHERE id IN (${Prisma.join(uniqueDeviceIds)})
+          `;
+          for (const row of dbDevices) {
+            committedSeqMap.set(row.id, Number(row.maxEnergySeq ?? 0));
+          }
+        }
 
-          // 1. 批量写入 EnergyData（重复序列自动忽略）
-          const values = dataPoints.map((p) =>
-            Prisma.sql`(${deviceId}, ${p.sequence}, ${today}, ${p.kwh}, ${p.percent}, ${power}, ${period})`
-          );
+        for (const write of batch) {
+          const { deviceId, dataPoints, power, period, today, currentHour } = write;
+
+          let currentSeq = committedSeqMap.get(deviceId) ?? 0;
+          const seenInWrite = new Set<number>();
+          const newPoints: Array<{ sequence: number; percent: number; kwh: number }> = [];
+          let actualTotalKwh = 0;
+          let actualMaxPower = 0;
+          let actualLastPower = 0;
+          let actualLastPercent = 0;
+          let actualMaxSeq = currentSeq;
+
+          for (const p of dataPoints) {
+            if (p.sequence <= currentSeq || seenInWrite.has(p.sequence)) {
+              continue;
+            }
+            seenInWrite.add(p.sequence);
+            newPoints.push(p);
+            const actualPower = power * (p.percent / 100);
+            actualTotalKwh += p.kwh;
+            actualMaxPower = Math.max(actualMaxPower, actualPower);
+            actualLastPower = actualPower;
+            actualLastPercent = p.percent;
+            actualMaxSeq = Math.max(actualMaxSeq, p.sequence);
+          }
+
+          if (newPoints.length === 0) {
+            continue;
+          }
+
+          committedSeqMap.set(deviceId, actualMaxSeq);
+
+          // 1. 批量写入 EnergyData（补充 id 主键，重复序列自动忽略）
+          const values = newPoints.map((p, idx) => {
+            const dataId = `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}${idx}`;
+            return Prisma.sql`(${dataId}, ${deviceId}, ${p.sequence}, ${today}, ${p.kwh}, ${p.percent}, ${power}, ${period})`;
+          });
           await tx.$executeRaw`
-            INSERT OR IGNORE INTO EnergyData (deviceId, sequence, date, kwh, percent, power, period)
+            INSERT OR IGNORE INTO EnergyData (id, deviceId, sequence, date, kwh, percent, power, period)
             VALUES ${Prisma.join(values)}
           `;
 
           // 2. 更新 Device（能耗事件到达时设备一定已存在，用纯 UPDATE 避免触发 NOT NULL 约束）
           await tx.$executeRaw`
             UPDATE Device SET
-              maxEnergySeq = MAX(maxEnergySeq, ${maxSeqInBatch}),
-              lastPower = ${lastPower},
-              lastPercent = ${lastPercent}
+              maxEnergySeq = MAX(maxEnergySeq, ${actualMaxSeq}),
+              lastPower = ${actualLastPower},
+              lastPercent = ${actualLastPercent}
             WHERE id = ${deviceId}
           `;
 
@@ -1124,7 +1278,7 @@ class GatewayService {
           const hourlyId = `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
           await tx.$executeRaw`
             INSERT INTO EnergyHourly (id, deviceId, date, hour, kwh, peakWatts, dataCount)
-            VALUES (${hourlyId}, ${deviceId}, ${today}, ${currentHour}, ${totalKwh}, ${maxPower}, ${dataPoints.length})
+            VALUES (${hourlyId}, ${deviceId}, ${today}, ${currentHour}, ${actualTotalKwh}, ${actualMaxPower}, ${newPoints.length})
             ON CONFLICT(deviceId, date, hour) DO UPDATE SET
               kwh = EnergyHourly.kwh + excluded.kwh,
               peakWatts = MAX(EnergyHourly.peakWatts, excluded.peakWatts),
@@ -1135,7 +1289,7 @@ class GatewayService {
           const recordId = `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
           await tx.$executeRaw`
             INSERT INTO EnergyRecord (id, deviceId, date, kwh, peakWatts)
-            VALUES (${recordId}, ${deviceId}, ${today}, ${totalKwh}, ${maxPower})
+            VALUES (${recordId}, ${deviceId}, ${today}, ${actualTotalKwh}, ${actualMaxPower})
             ON CONFLICT(deviceId, date) DO UPDATE SET
               kwh = EnergyRecord.kwh + excluded.kwh,
               peakWatts = MAX(EnergyRecord.peakWatts, excluded.peakWatts)
@@ -1144,16 +1298,20 @@ class GatewayService {
       }, { maxWait: 15000, timeout: 30000 });
 
       debug(`[ENERGY] Batch saved: ${batch.length} devices in ${Date.now() - startTime}ms`);
-
+    } catch (err) {
+      debug(`[ENERGY] Batch save failed:`, err);
+      for (const write of batch) {
+        if (this._lastQueuedEnergySeq.get(write.deviceId) === write.maxSeqInBatch) {
+          this._lastQueuedEnergySeq.delete(write.deviceId);
+        }
+      }
+      // 失败不重试：maxEnergySeq 未更新，下次网关上报会重新包含这些数据
+    } finally {
+      this._processingEnergyBatch = false;
       // 如果处理期间有新事件入队，继续处理下一批
       if (this._pendingEnergyWrites.length > 0) {
         this._scheduleEnergyBatch();
       }
-    } catch (err) {
-      debug(`[ENERGY] Batch save failed:`, err);
-      // 失败不重试：maxEnergySeq 未更新，下次网关上报会重新包含这些数据
-    } finally {
-      this._processingEnergyBatch = false;
     }
   }
 
