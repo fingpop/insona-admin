@@ -10,6 +10,10 @@ type SSEConsumer = (data: string) => void;
 
 const gatewayDebugEnabled = process.env.GATEWAY_DEBUG === "true";
 const gatewayTraceRawEnabled = process.env.GATEWAY_TRACE_RAW === "true";
+const DEVICE_EVENT_DEDUP_WINDOW_MS = 10_000;
+const DEVICE_EVENT_BATCH_DELAY_MS = 300;
+const DEVICE_EVENT_BATCH_MAX_SIZE = 500;
+const DEVICE_EVENT_QUEUE_MAX_SIZE = 5000;
 
 function debug(...args: unknown[]) {
   if (!gatewayDebugEnabled) return;
@@ -67,6 +71,18 @@ class GatewayService {
   }> = [];
   private _processingEnergyBatch: boolean = false;
   private _energyBatchTimer: NodeJS.Timeout | null = null;
+
+  private _pendingDeviceEvents: Array<{
+    type: string;
+    deviceId: string;
+    message: string;
+    status: string;
+    metadata: string;
+    timestamp: Date;
+  }> = [];
+  private _processingDeviceEvents: boolean = false;
+  private _deviceEventBatchTimer: NodeJS.Timeout | null = null;
+  private _lastDeviceEventKey: Map<string, { key: string; at: number }> = new Map();
 
   constructor(gatewayId: string = "default") {
     this.gatewayId = gatewayId;
@@ -173,6 +189,20 @@ class GatewayService {
       }
     }
     this._lastQueuedEnergySeq.clear();
+    if (this._deviceEventBatchTimer) {
+      clearTimeout(this._deviceEventBatchTimer);
+      this._deviceEventBatchTimer = null;
+    }
+    if (this._pendingDeviceEvents.length > 0) {
+      try {
+        while (this._pendingDeviceEvents.length > 0 && !this._processingDeviceEvents) {
+          await this._processDeviceEventBatch();
+        }
+      } catch (err) {
+        logger.error("Gateway", `断连时设备事件刷写失败: ${err instanceof Error ? err.message : err}`);
+      }
+    }
+    this._lastDeviceEventKey.clear();
     this._destroyCurrentSocket();
     this._status = "disconnected";
     this._connecting = false;
@@ -999,6 +1029,8 @@ class GatewayService {
       return;
     }
 
+    await prismaReady;
+
     // 查询设备信息（组设备在数据库中存储为 meshId:did 复合 ID）
     let deviceId = did as string;
     let device = await prisma.device.findUnique({ where: { id: deviceId } });
@@ -1028,19 +1060,66 @@ class GatewayService {
       eventMessage = `${device.name}: ${JSON.stringify(msg)}`;
     }
 
+    const nowMs = Date.now();
+    const dedupKey = `${eventType}:${eventMessage}`;
+    const prev = this._lastDeviceEventKey.get(deviceId);
+    if (prev && prev.key === dedupKey && nowMs - prev.at < DEVICE_EVENT_DEDUP_WINDOW_MS) {
+      debug(`[DEVICE EVENT] Deduplicated ${deviceId}: ${dedupKey}`);
+      return;
+    }
+    if (this._lastDeviceEventKey.size > DEVICE_EVENT_QUEUE_MAX_SIZE) {
+      this._lastDeviceEventKey.clear();
+    }
+    this._lastDeviceEventKey.set(deviceId, { key: dedupKey, at: nowMs });
+
+    const compactMetadata = JSON.stringify({
+      evt,
+      value,
+      ...(meshid ? { meshid } : {}),
+    });
+
+    this._pendingDeviceEvents.push({
+      type: eventType,
+      deviceId,
+      message: eventMessage,
+      status: "unread",
+      metadata: compactMetadata,
+      timestamp: new Date(nowMs),
+    });
+
+    if (this._pendingDeviceEvents.length > DEVICE_EVENT_QUEUE_MAX_SIZE) {
+      const overflow = this._pendingDeviceEvents.length - DEVICE_EVENT_QUEUE_MAX_SIZE;
+      this._pendingDeviceEvents.splice(0, overflow);
+    }
+
+    this._scheduleDeviceEventBatch();
+  }
+
+  private _scheduleDeviceEventBatch() {
+    if (this._deviceEventBatchTimer) return;
+    this._deviceEventBatchTimer = setTimeout(() => {
+      this._deviceEventBatchTimer = null;
+      void this._processDeviceEventBatch();
+    }, DEVICE_EVENT_BATCH_DELAY_MS);
+    this._deviceEventBatchTimer.unref();
+  }
+
+  private async _processDeviceEventBatch() {
+    if (this._processingDeviceEvents) return;
+    if (this._pendingDeviceEvents.length === 0) return;
+
+    this._processingDeviceEvents = true;
     try {
-      await prisma.dashboardEvent.create({
-        data: {
-          type: eventType,
-          deviceId: deviceId,
-          message: eventMessage,
-          status: "unread",
-          metadata: JSON.stringify(msg),
-        },
-      });
-      debug(`[DEVICE EVENT] Created event for ${deviceId}: ${eventMessage}`);
+      const batch = this._pendingDeviceEvents.splice(0, DEVICE_EVENT_BATCH_MAX_SIZE);
+      await prisma.dashboardEvent.createMany({ data: batch });
+      debug(`[DEVICE EVENT] Batch saved: ${batch.length} events`);
     } catch (err) {
-      debug(`[DEVICE EVENT] Failed to create event:`, err);
+      debug("[DEVICE EVENT] Failed to save batch:", err);
+    } finally {
+      this._processingDeviceEvents = false;
+      if (this._pendingDeviceEvents.length > 0) {
+        this._scheduleDeviceEventBatch();
+      }
     }
   }
 

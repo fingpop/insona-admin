@@ -164,7 +164,6 @@ model EnergyHourly {
   device    Device   @relation(fields: [deviceId], references: [id])
 
   @@unique([deviceId, date, hour])  // 每个设备每天每小时的唯一记录
-  @@index([deviceId, date])
   @@index([date])
 }
 

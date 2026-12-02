@@ -58,10 +58,12 @@ vi.mock('net', () => {
 });
 
 interface MockDbState {
-  devices: Map<string, { id: string; maxEnergySeq: number; lastPower: number; lastPercent: number }>;
+  devices: Map<string, { id: string; name?: string; maxEnergySeq: number; lastPower: number; lastPercent: number }>;
   energyData: Array<{ id: string; deviceId: string; sequence: number; date: string; kwh: number; percent: number; power: number; period: number }>;
   energyHourly: Map<string, { id: string; deviceId: string; date: string; hour: number; kwh: number; peakWatts: number; dataCount: number }>;
   energyRecord: Map<string, { id: string; deviceId: string; date: string; kwh: number; peakWatts: number }>;
+  dashboardEvents: Array<{ type: string; deviceId: string; message: string; status: string; metadata: string; timestamp: Date }>;
+  dashboardEventBatches: number;
   failNextTransaction: boolean;
   executedSqls: Array<{ sql: string; values: unknown[] }>;
 }
@@ -71,6 +73,8 @@ const mockDb: MockDbState = {
   energyData: [],
   energyHourly: new Map(),
   energyRecord: new Map(),
+  dashboardEvents: [],
+  dashboardEventBatches: 0,
   failNextTransaction: false,
   executedSqls: [],
 };
@@ -228,6 +232,13 @@ vi.mock('@/lib/prisma', () => {
     energyData: {
       deleteMany: vi.fn(async () => ({ count: 0 })),
     },
+    dashboardEvent: {
+      createMany: vi.fn(async ({ data }: { data: MockDbState['dashboardEvents'] }) => {
+        mockDb.dashboardEventBatches++;
+        mockDb.dashboardEvents.push(...data);
+        return { count: data.length };
+      }),
+    },
     $executeRawUnsafe: vi.fn(async () => 0),
     $transaction: vi.fn(async (fn: (tx: ReturnType<typeof createTxMock>) => Promise<unknown>) => {
       if (mockDb.failNextTransaction) {
@@ -266,6 +277,8 @@ describe('GatewayService reconnect & energy deduplication', () => {
     mockDb.energyData.length = 0;
     mockDb.energyHourly.clear();
     mockDb.energyRecord.clear();
+    mockDb.dashboardEvents.length = 0;
+    mockDb.dashboardEventBatches = 0;
     mockDb.failNextTransaction = false;
     mockDb.executedSqls.length = 0;
     vi.clearAllMocks();
@@ -474,5 +487,52 @@ describe('GatewayService reconnect & energy deduplication', () => {
     expect(mockDb.energyData.length).toBe(1);
 
     await svc.disconnect();
+  });
+
+  it('batches and deduplicates DashboardEvent writes and flushes on disconnect', async () => {
+    const { GatewayService } = await import('@/lib/gateway/GatewayService');
+    const svc = new GatewayService('gw-test');
+
+    mockDb.devices.set('DEV_A', { id: 'DEV_A', name: '筒灯A', maxEnergySeq: 0, lastPower: 0, lastPercent: 0 });
+    mockDb.devices.set('DEV_B', { id: 'DEV_B', name: '筒灯B', maxEnergySeq: 0, lastPower: 0, lastPercent: 0 });
+
+    socketBehaviors.push('success');
+    await svc.connect('172.16.3.250', 8091);
+
+    const activeSocket = createdSockets[0];
+    const offlineA = Buffer.from(
+      JSON.stringify({ version: 1, uuid: 2001, method: 's.event', evt: 'status', did: 'DEV_A', value: [0], extra: 'ignored' }) + '\r\n'
+    );
+    const offlineB = Buffer.from(
+      JSON.stringify({ version: 1, uuid: 2002, method: 's.event', evt: 'status', did: 'DEV_B', value: [0] }) + '\r\n'
+    );
+    const onoffA = Buffer.from(
+      JSON.stringify({ version: 1, uuid: 2003, method: 's.event', evt: 'onoff', did: 'DEV_A', value: [1] }) + '\r\n'
+    );
+
+    // Emit duplicate offlineA 3 times + offlineB once in same window
+    activeSocket.emit('data', offlineA);
+    activeSocket.emit('data', offlineA);
+    activeSocket.emit('data', offlineA);
+    activeSocket.emit('data', offlineB);
+
+    await vi.advanceTimersByTimeAsync(350);
+
+    // Deduplicated to 2 events (1 DEV_A offline + 1 DEV_B offline) in 1 batch createMany call
+    expect(mockDb.dashboardEventBatches).toBe(1);
+    expect(mockDb.dashboardEvents.length).toBe(2);
+    expect(mockDb.dashboardEvents[0].message).toBe('筒灯A 已离线');
+    expect(mockDb.dashboardEvents[1].message).toBe('筒灯B 已离线');
+    expect(JSON.parse(mockDb.dashboardEvents[0].metadata)).toEqual({ evt: 'status', value: [0] });
+
+    // Emit another event and disconnect before 300ms timer fires -> disconnect() must flush it
+    activeSocket.emit('data', onoffA);
+    await vi.advanceTimersByTimeAsync(0);
+    await svc.disconnect();
+
+    expect(mockDb.dashboardEventBatches).toBe(2);
+    expect(mockDb.dashboardEvents.length).toBe(3);
+    expect(mockDb.dashboardEvents[2].type).toBe('device_action');
+    expect(mockDb.dashboardEvents[2].message).toBe('筒灯A 已开启');
   });
 });

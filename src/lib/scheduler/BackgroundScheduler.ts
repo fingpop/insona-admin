@@ -8,23 +8,113 @@ import { runSchedulerTick } from './SchedulerCore';
 import { multiGatewayService } from '@/lib/gateway/MultiGatewayService';
 import { prisma } from '@/lib/prisma';
 import { logger } from '@/lib/logger';
+import { getLocalDateOffset } from '@/lib/utils';
 
 let schedulerInterval: NodeJS.Timeout | null = null;
 let deviceAliveRefreshInterval: NodeJS.Timeout | null = null;
+let eventCleanupInterval: NodeJS.Timeout | null = null;
+let hourlyCleanupInterval: NodeJS.Timeout | null = null;
+let initialCleanupTimer: NodeJS.Timeout | null = null;
+
+let isRunningEventCleanup = false;
+let isRunningHourlyCleanup = false;
 
 const DEVICE_ALIVE_REFRESH_INTERVAL = 5 * 60 * 1000; // 5 minutes
 const EVENT_CLEANUP_INTERVAL = 60 * 60 * 1000; // 1 hour
-const EVENT_RETENTION_DAYS = 7; // Keep events for 7 days
+const HOURLY_CLEANUP_INTERVAL = 6 * 60 * 60 * 1000; // 6 hours
+const INITIAL_CLEANUP_DELAY_MS = 60 * 1000; // 60 seconds
+const EVENT_RETENTION_DAYS = Math.max(1, Number(process.env.EVENT_RETENTION_DAYS) || 7);
+const ENERGY_HOURLY_RETENTION_DAYS = Math.max(1, Number(process.env.ENERGY_HOURLY_RETENTION_DAYS) || 90);
+const CLEANUP_BATCH_SIZE = 500;
+const CLEANUP_MAX_BATCHES_PER_RUN = 100;
+const CLEANUP_BATCH_DELAY_MS = 50;
 
-let eventCleanupInterval: NodeJS.Timeout | null = null;
+export interface CleanupBatchOptions {
+  batchSize?: number;
+  maxBatches?: number;
+  batchDelayMs?: number;
+}
 
-async function cleanupOldEvents() {
-  const cutoff = new Date(Date.now() - EVENT_RETENTION_DAYS * 24 * 60 * 60 * 1000);
-  const result = await prisma.dashboardEvent.deleteMany({
-    where: { timestamp: { lt: cutoff } },
-  });
-  if (result.count > 0) {
-    logger.info("Scheduler", `清理过期事件: ${result.count} 条（>${EVENT_RETENTION_DAYS} 天）`);
+async function deleteInBatches(
+  fetchIds: (take: number) => Promise<Array<{ id: string }>>,
+  deleteByIds: (ids: string[]) => Promise<{ count: number }>,
+  options: CleanupBatchOptions = {}
+): Promise<number> {
+  const batchSize = options.batchSize ?? CLEANUP_BATCH_SIZE;
+  const maxBatches = options.maxBatches ?? CLEANUP_MAX_BATCHES_PER_RUN;
+  const batchDelayMs = options.batchDelayMs ?? CLEANUP_BATCH_DELAY_MS;
+  let totalDeleted = 0;
+
+  for (let i = 0; i < maxBatches; i++) {
+    const rows = await fetchIds(batchSize);
+    if (rows.length === 0) break;
+
+    const result = await deleteByIds(rows.map((r) => r.id));
+    totalDeleted += result.count;
+
+    if (rows.length < batchSize) break;
+    if (batchDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, batchDelayMs));
+    }
+  }
+
+  return totalDeleted;
+}
+
+export async function cleanupOldEvents(options: CleanupBatchOptions = {}): Promise<number> {
+  if (isRunningEventCleanup) return 0;
+  isRunningEventCleanup = true;
+  try {
+    const cutoff = new Date(Date.now() - EVENT_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+    const totalDeleted = await deleteInBatches(
+      (take) =>
+        prisma.dashboardEvent.findMany({
+          where: { timestamp: { lt: cutoff } },
+          select: { id: true },
+          take,
+        }),
+      (ids) =>
+        prisma.dashboardEvent.deleteMany({
+          where: { id: { in: ids } },
+        }),
+      options
+    );
+    if (totalDeleted > 0) {
+      logger.info("Scheduler", `清理过期事件: ${totalDeleted} 条（>${EVENT_RETENTION_DAYS} 天）`);
+    }
+    return totalDeleted;
+  } finally {
+    isRunningEventCleanup = false;
+  }
+}
+
+export async function cleanupOldEnergyHourly(
+  options: CleanupBatchOptions & { retentionDays?: number } = {}
+): Promise<number> {
+  if (isRunningHourlyCleanup) return 0;
+  isRunningHourlyCleanup = true;
+  try {
+    const retentionDays = Math.max(1, options.retentionDays ?? ENERGY_HOURLY_RETENTION_DAYS);
+    const cutoffDate = getLocalDateOffset(-retentionDays);
+    const totalDeleted = await deleteInBatches(
+      (take) =>
+        prisma.energyHourly.findMany({
+          where: { date: { lt: cutoffDate } },
+          select: { id: true },
+          take,
+        }),
+      (ids) =>
+        prisma.energyHourly.deleteMany({
+          where: { id: { in: ids } },
+        }),
+      options
+    );
+    if (totalDeleted > 0) {
+      logger.info("Scheduler", `清理过期小时能耗: ${totalDeleted} 条（<${cutoffDate}，保留 ${retentionDays} 天）`);
+    }
+    return totalDeleted;
+  } finally {
+    isRunningHourlyCleanup = false;
   }
 }
 
@@ -89,7 +179,7 @@ export function startScheduler() {
 
   logger.info("Scheduler", `设备在线状态刷新已启动，每 ${DEVICE_ALIVE_REFRESH_INTERVAL / 1000} 秒执行一次`);
 
-  // 启动旧事件清理（每小时检查一次，删除 7 天前的事件）
+  // 启动旧事件清理（每小时检查一次，分批删除 7 天前的事件）
   eventCleanupInterval = setInterval(async () => {
     try {
       await cleanupOldEvents();
@@ -98,12 +188,31 @@ export function startScheduler() {
     }
   }, EVENT_CLEANUP_INTERVAL);
 
-  // 启动时立即执行一次清理
-  cleanupOldEvents().catch((err) => {
-    logger.error("Scheduler", "事件初始清理失败:", err);
-  });
+  // 启动过期小时能耗清理（每 6 小时检查一次，分批删除超出保留天数的小时记录）
+  hourlyCleanupInterval = setInterval(async () => {
+    try {
+      await cleanupOldEnergyHourly();
+    } catch (err) {
+      logger.error("Scheduler", "小时能耗定时清理失败:", err);
+    }
+  }, HOURLY_CLEANUP_INTERVAL);
+
+  // 启动后延迟 60 秒执行首次清理，避免与启动同步争夺 SQLite 写锁
+  initialCleanupTimer = setTimeout(() => {
+    initialCleanupTimer = null;
+    cleanupOldEvents()
+      .catch((err) => {
+        logger.error("Scheduler", "事件初始清理失败:", err);
+      })
+      .then(() => cleanupOldEnergyHourly())
+      .catch((err) => {
+        logger.error("Scheduler", "小时能耗初始清理失败:", err);
+      });
+  }, INITIAL_CLEANUP_DELAY_MS);
+  initialCleanupTimer.unref();
 
   logger.info("Scheduler", `事件清理已启动，每 ${EVENT_CLEANUP_INTERVAL / 60000} 分钟执行一次，保留 ${EVENT_RETENTION_DAYS} 天`);
+  logger.info("Scheduler", `小时能耗清理已启动，每 ${HOURLY_CLEANUP_INTERVAL / 3600000} 小时执行一次，保留 ${ENERGY_HOURLY_RETENTION_DAYS} 天`);
 }
 
 export function stopScheduler() {
@@ -117,9 +226,18 @@ export function stopScheduler() {
     deviceAliveRefreshInterval = null;
     logger.info("Scheduler", "设备在线状态刷新已停止");
   }
+  if (initialCleanupTimer) {
+    clearTimeout(initialCleanupTimer);
+    initialCleanupTimer = null;
+  }
   if (eventCleanupInterval) {
     clearInterval(eventCleanupInterval);
     eventCleanupInterval = null;
     logger.info("Scheduler", "事件清理已停止");
+  }
+  if (hourlyCleanupInterval) {
+    clearInterval(hourlyCleanupInterval);
+    hourlyCleanupInterval = null;
+    logger.info("Scheduler", "小时能耗清理已停止");
   }
 }

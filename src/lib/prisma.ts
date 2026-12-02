@@ -23,9 +23,15 @@ async function initPrisma() {
   try {
     // PRAGMA journal_mode 和 busy_timeout 会返回结果，必须用 $queryRawUnsafe
     await prisma.$queryRawUnsafe("PRAGMA journal_mode=WAL");
-    await prisma.$queryRawUnsafe("PRAGMA busy_timeout=10000");
+    await prisma.$queryRawUnsafe("PRAGMA busy_timeout=15000");
     await prisma.$queryRawUnsafe("PRAGMA synchronous=NORMAL");
-    await prisma.$queryRawUnsafe("PRAGMA cache_size=-8000"); // 8MB 缓存
+    await prisma.$queryRawUnsafe("PRAGMA cache_size=-64000"); // 64MB 缓存
+    await prisma.$queryRawUnsafe("PRAGMA temp_store=MEMORY");
+    try {
+      await prisma.$queryRawUnsafe("PRAGMA mmap_size=268435456"); // 256MB 内存映射
+    } catch {
+      // 部分受限容器环境可能不支持 mmap_size，忽略非致命错误
+    }
     console.log("[Prisma] SQLite PRAGMAs applied successfully");
   } catch (err) {
     console.error("[Prisma] Failed to apply SQLite PRAGMAs:", err);
@@ -33,8 +39,7 @@ async function initPrisma() {
   }
 }
 
-// 全局单例：确保 PRAGMA 只初始化一次
+// 全局单例：确保 PRAGMA 与 PrismaClient 在开发与生产环境均只初始化一次
 export const prismaReady = globalForPrisma.prismaInit ?? initPrisma();
 globalForPrisma.prismaInit = prismaReady;
-
-if (process.env.NODE_ENV !== "production") globalForPrisma.prisma = prisma;
+globalForPrisma.prisma = prisma;
